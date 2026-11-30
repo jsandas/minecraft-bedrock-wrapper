@@ -69,7 +69,7 @@ func resolveBuildMetadata(info *debug.BuildInfo, metadata buildMetadata) buildMe
 }
 
 func run(args []string) int {
-	logger := slog.New(slog.DiscardHandler)
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	flags, err := parseFlags(args)
 	if err != nil {
 		return handleFlagError(err)
