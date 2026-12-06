@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -123,5 +124,44 @@ func TestHandleReadinessNotReady(t *testing.T) {
 	body, _ := io.ReadAll(rr.Body)
 	if string(body) != expected {
 		t.Errorf("Handler returned body %v, expected %v", string(body), expected)
+	}
+}
+
+func TestHandleIndexIncludesAuthButtonBehavior(t *testing.T) {
+	r := runner.New("echo", "test")
+	srv := &Server{
+		runner:      r,
+		connections: make(map[*websocket.Conn]bool),
+		authKey:     "test-key",
+		logger:      slog.New(slog.DiscardHandler),
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "/", nil)
+	if err != nil {
+		t.Fatalf("Failed to create request: %v", err)
+	}
+
+	rr := httptest.NewRecorder()
+	srv.handleIndex(rr, req)
+
+	if status := rr.Code; status != http.StatusOK {
+		t.Fatalf("Handler returned status code %v, expected %v", status, http.StatusOK)
+	}
+
+	body := rr.Body.String()
+	if !strings.Contains(body, `id="auth-button"`) {
+		t.Errorf("Expected index page to include auth button")
+	}
+	if !strings.Contains(body, "function logout()") {
+		t.Errorf("Expected index page to include logout function")
+	}
+	if !strings.Contains(body, "function login()") {
+		t.Errorf("Expected index page to include login function")
+	}
+	if !strings.Contains(body, "function updateAuthButton()") {
+		t.Errorf("Expected index page to include auth button update function")
+	}
+	if !strings.Contains(body, "output.textContent = '';") {
+		t.Errorf("Expected index page to clear output on logout")
 	}
 }
