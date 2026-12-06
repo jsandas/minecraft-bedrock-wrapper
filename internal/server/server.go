@@ -263,6 +263,12 @@ const htmlTemplate = `
             color: #d4d4d4;
             padding: 20px;
         }
+        #top-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 10px;
+        }
         #output {
             white-space: pre-wrap;
             padding: 10px;
@@ -300,12 +306,13 @@ const htmlTemplate = `
             background: #1177bb;
         }
         .status {
-            position: fixed;
-            top: 10px;
-            right: 10px;
             padding: 5px 10px;
             border-radius: 4px;
             font-size: 12px;
+            color: #ffffff;
+            font-weight: bold;
+            min-width: 90px;
+            text-align: center;
         }
         .status.connected { background: #6A9955; }
         .status.disconnected { background: #F44747; }
@@ -314,8 +321,32 @@ const htmlTemplate = `
         let ws;
         let reconnectAttempts = 0;
         const maxReconnectAttempts = 5;
+        let isLoggingOut = false;
+
+        function setInputEnabled(enabled) {
+            document.getElementById('command-input').disabled = !enabled;
+            document.getElementById('send-button').disabled = !enabled;
+        }
+
+        function updateAuthButton() {
+            const button = document.getElementById('auth-button');
+            const isConnected = ws && ws.readyState === WebSocket.OPEN;
+
+            if (isConnected) {
+                button.textContent = 'Logout';
+                button.onclick = logout;
+                return;
+            }
+
+            button.textContent = 'Login';
+            button.onclick = login;
+        }
 
         function connect() {
+            if (isLoggingOut) {
+                return;
+            }
+
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             let authKey = localStorage.getItem('authKey');
             if (!authKey) {
@@ -339,17 +370,26 @@ const htmlTemplate = `
                 status.textContent = 'Connected';
                 status.className = 'status connected';
                 reconnectAttempts = 0;
+                setInputEnabled(true);
+                updateAuthButton();
             };
 
             ws.onclose = function(event) {
                 console.log('Disconnected from server:', event.code);
+                if (isLoggingOut) {
+                    return;
+                }
+
                 const status = document.getElementById('status');
                 status.textContent = 'Disconnected';
                 status.className = 'status disconnected';
+                setInputEnabled(false);
+                updateAuthButton();
 
                 // Check if it was an auth error (code 1008 is policy violation)
                 if (event.code === 1008) {
                     localStorage.removeItem('authKey'); // Clear invalid key
+                    updateAuthButton();
                     const output = document.getElementById('output');
                     output.innerHTML +=
                         '<div class="disconnected">Authentication failed. ' +
@@ -389,6 +429,31 @@ const htmlTemplate = `
             input.value = '';
         }
 
+        function logout() {
+            isLoggingOut = true;
+            updateAuthButton();
+            localStorage.removeItem('authKey');
+            reconnectAttempts = maxReconnectAttempts;
+            setInputEnabled(false);
+
+            if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+                ws.close(1000, 'logout');
+            }
+
+            const status = document.getElementById('status');
+            status.textContent = 'Disconnected';
+            status.className = 'status disconnected';
+
+            const output = document.getElementById('output');
+            output.textContent = '';
+        }
+
+        function login() {
+            isLoggingOut = false;
+            reconnectAttempts = 0;
+            connect();
+        }
+
         document.addEventListener('DOMContentLoaded', function() {
             const input = document.getElementById('command-input');
             input.addEventListener('keypress', function(e) {
@@ -397,17 +462,22 @@ const htmlTemplate = `
                     sendCommand();
                 }
             });
+            setInputEnabled(false);
+            updateAuthButton();
             connect();
         });
     </script>
 </head>
 <body>
-    <div id="status" class="status disconnected">Disconnected</div>
+    <div id="top-bar">
+        <div id="status" class="status disconnected">Disconnected</div>
+        <button id="auth-button" onclick="login()">Login</button>
+    </div>
     <h1>Minecraft Server Output</h1>
     <div id="output"></div>
     <div id="input-container">
         <input type="text" id="command-input" placeholder="Type a command and press Enter">
-        <button onclick="sendCommand()">Send</button>
+        <button id="send-button" onclick="sendCommand()">Send</button>
     </div>
 </body>
 </html>

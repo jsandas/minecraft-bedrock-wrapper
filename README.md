@@ -20,6 +20,7 @@ A lightweight Go wrapper and daemon for managing the official [Minecraft Bedrock
 ## Web Console UI
 
 The embedded web UI provides real-time log monitoring and an interactive command prompt to communicate directly with the Minecraft Bedrock server's standard input.
+It also includes a **Logout/Login** action that clears the locally stored authentication key, clears console output, disconnects the active session, and allows re-authentication without a full page refresh.
 
 ![Minecraft Bedrock Web UI](images/webui.png)
 
