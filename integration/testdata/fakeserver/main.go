@@ -5,20 +5,28 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"strings"
 )
 
 func main() {
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
-		switch scanner.Text() {
-		case "ready":
+		line := scanner.Text()
+		switch {
+		case line == "ready":
 			fmt.Println("Server started")
-		case "say hello":
+		case line == "say hello":
 			fmt.Println("stdout: say hello")
 			fmt.Fprintln(os.Stderr, "stderr: say hello")
-		case "stop":
+		case strings.HasPrefix(line, "join "):
+			name := strings.TrimPrefix(line, "join ")
+			fmt.Printf("[2025-07-15 03:40:12:123 INFO] Player connected: %s, xuid: 1001\n", name)
+		case strings.HasPrefix(line, "leave "):
+			name := strings.TrimPrefix(line, "leave ")
+			fmt.Printf("[2025-07-15 03:45:00:456 INFO] Player disconnected: %s, xuid: 1001\n", name)
+		case line == "stop":
 			return
-		case "fail":
+		case line == "fail":
 			os.Exit(7)
 		}
 	}

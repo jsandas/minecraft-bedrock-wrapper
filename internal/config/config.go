@@ -8,13 +8,86 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 const (
-	DefaultPort = "19132"
-	envKeyParts = 2
+	DefaultPort       = "19132"
+	DefaultServerName = "Dedicated Server"
+	DefaultGamemode   = "survival"
+	DefaultLevelName  = "Bedrock level"
+	DefaultMaxPlayers = 10
+	envKeyParts       = 2
 )
+
+// ServerProperties holds server metadata loaded from server.properties.
+type ServerProperties struct {
+	ServerName string
+	Gamemode   string
+	LevelName  string
+	MaxPlayers int
+	LevelSeed  string
+}
+
+// ReadServerProperties reads selected metadata properties from server.properties
+// inside appDir, applying Bedrock defaults for missing values.
+func ReadServerProperties(appDir string) (ServerProperties, error) {
+	props := ServerProperties{
+		ServerName: DefaultServerName,
+		Gamemode:   DefaultGamemode,
+		LevelName:  DefaultLevelName,
+		MaxPlayers: DefaultMaxPlayers,
+	}
+
+	root, err := os.OpenRoot(filepath.Clean(appDir))
+	if err != nil {
+		return props, fmt.Errorf("error opening app root: %w", err)
+	}
+	defer root.Close()
+
+	lines, err := readPropertiesFile(root, "server.properties")
+	if err != nil {
+		return props, fmt.Errorf("error reading properties file: %w", err)
+	}
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+
+		key, value, ok := parsePropertyLine(trimmed)
+		if !ok {
+			continue
+		}
+
+		switch key {
+		case "server-name":
+			if value != "" {
+				props.ServerName = value
+			}
+		case "gamemode":
+			if value != "" {
+				props.Gamemode = value
+			}
+		case "level-name":
+			if value != "" {
+				props.LevelName = value
+			}
+		case "max-players":
+			if n, convErr := strconv.Atoi(value); convErr == nil && n >= 0 {
+				props.MaxPlayers = n
+			}
+		case "level-seed":
+			if value != "" {
+				props.LevelSeed = value
+			}
+		}
+	}
+
+	return props, nil
+}
 
 // UpdateServerProperties reads environment variables prefixed with CFG_ and updates
 // the server.properties file accordingly.

@@ -1,16 +1,22 @@
 package server
 
 import (
+	"encoding/json"
+	"errors"
 	"html/template"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 
+	"github.com/jsandas/bedrock-server/internal/config"
 	"github.com/jsandas/bedrock-server/internal/runner"
 )
 
@@ -23,6 +29,16 @@ const (
 	outputLimit       = 1000
 )
 
+// Info represents the server metadata returned by /api/info.
+type Info struct {
+	ServerName    string `json:"serverName"`
+	GameMode      string `json:"gameMode"`
+	LevelName     string `json:"levelName"`
+	WorldSeed     string `json:"worldSeed"`
+	PlayersOnline int    `json:"playersOnline"`
+	MaxPlayers    int    `json:"maxPlayers"`
+}
+
 // Server handles the HTTP endpoints and web UI.
 type Server struct {
 	runner             *runner.Runner
@@ -31,6 +47,7 @@ type Server struct {
 	outputBuffer       []string
 	authKey            string   // Pre-shared key for authentication
 	allowedOriginHosts []string // Allowed websocket origin hosts.
+	workDir            string
 	logger             *slog.Logger
 }
 
@@ -39,25 +56,27 @@ type Config struct {
 	Runner             *runner.Runner
 	AuthKey            string
 	AllowedOriginHosts []string
+	WorkDir            string
 	Logger             *slog.Logger
 }
 
 // New creates a new Server instance.
-func New(config Config) *Server {
-	if len(config.AllowedOriginHosts) == 0 {
-		config.AllowedOriginHosts = []string{"localhost", "127.0.0.1", "::1"}
+func New(cfg Config) *Server {
+	if len(cfg.AllowedOriginHosts) == 0 {
+		cfg.AllowedOriginHosts = []string{"localhost", "127.0.0.1", "::1"}
 	}
 
-	if config.Logger == nil {
-		config.Logger = slog.New(slog.DiscardHandler)
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 
 	srv := &Server{
-		runner:             config.Runner,
+		runner:             cfg.Runner,
 		connections:        make(map[*websocket.Conn]bool),
-		authKey:            config.AuthKey,
-		allowedOriginHosts: config.AllowedOriginHosts,
-		logger:             config.Logger,
+		authKey:            cfg.AuthKey,
+		allowedOriginHosts: cfg.AllowedOriginHosts,
+		workDir:            cfg.WorkDir,
+		logger:             cfg.Logger,
 	}
 
 	// Start goroutine to handle runner output
@@ -80,6 +99,7 @@ func (s *Server) Start(addr string) error {
 
 	// Protected routes with auth middleware.
 	mux.HandleFunc("/ws", s.authMiddleware(s.handleWebSocket))
+	mux.HandleFunc("/api/info", s.authMiddleware(s.handleInfo))
 
 	server := &http.Server{
 		Addr:              addr,
@@ -244,6 +264,94 @@ func (s *Server) handleReadiness(w http.ResponseWriter, _ *http.Request) {
 	}
 }
 
+func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	info := s.collectInfo()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(info); err != nil {
+		s.logger.WarnContext(r.Context(), "Failed to encode server info response", "err", err)
+	}
+}
+
+func (s *Server) collectInfo() Info {
+	info := Info{
+		ServerName: config.DefaultServerName,
+		GameMode:   config.DefaultGamemode,
+		LevelName:  config.DefaultLevelName,
+		MaxPlayers: config.DefaultMaxPlayers,
+	}
+
+	var fallbackSeed string
+	if s.workDir != "" {
+		props, err := config.ReadServerProperties(s.workDir)
+		if err == nil {
+			info.ServerName = props.ServerName
+			info.GameMode = props.Gamemode
+			info.LevelName = props.LevelName
+			info.MaxPlayers = props.MaxPlayers
+			fallbackSeed = props.LevelSeed
+		} else if !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("Failed to read server properties for info endpoint", "err", err)
+		}
+	}
+
+	var worldDir string
+	if s.runner != nil {
+		rt := s.runner.RuntimeInfo()
+		info.PlayersOnline = rt.PlayersOnline
+		if rt.MaxPlayers > 0 {
+			info.MaxPlayers = rt.MaxPlayers
+		}
+		if rt.LevelName != "" {
+			info.LevelName = rt.LevelName
+		}
+		if rt.GameMode != "" {
+			info.GameMode = rt.GameMode
+		}
+		worldDir = rt.WorldDir
+	}
+
+	info.GameMode = formatGameMode(info.GameMode)
+
+	if s.workDir != "" {
+		if worldDir == "" && info.LevelName != "" {
+			worldDir = filepath.Join("worlds", info.LevelName)
+		}
+		if worldDir != "" {
+			seed, err := config.ReadWorldSeed(s.workDir, worldDir)
+			if err == nil {
+				info.WorldSeed = strconv.FormatInt(seed, 10)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				s.logger.Warn("Failed to read world seed", "worldDir", worldDir, "err", err)
+			}
+		}
+		if info.WorldSeed == "" && fallbackSeed != "" {
+			info.WorldSeed = fallbackSeed
+		}
+	}
+
+	return info
+}
+
+func formatGameMode(mode string) string {
+	trimmed := strings.TrimSpace(mode)
+	switch strings.ToLower(trimmed) {
+	case "0", "survival":
+		return "Survival"
+	case "1", "creative":
+		return "Creative"
+	case "2", "adventure":
+		return "Adventure"
+	default:
+		return trimmed
+	}
+}
+
 func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	tmpl := template.Must(template.New("index").Parse(htmlTemplate))
 	if err := tmpl.Execute(w, nil); err != nil {
@@ -316,12 +424,133 @@ const htmlTemplate = `
         }
         .status.connected { background: #6A9955; }
         .status.disconnected { background: #F44747; }
+        #server-info {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+            gap: 10px;
+            margin-bottom: 16px;
+        }
+        #server-info.hidden {
+            display: none;
+        }
+        .info-card {
+            background: #2d2d2d;
+            border: 1px solid #3d3d3d;
+            border-radius: 5px;
+            padding: 10px 12px;
+        }
+        .info-label {
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: #9e9e9e;
+            margin-bottom: 4px;
+        }
+        .info-value {
+            font-size: 14px;
+            font-weight: bold;
+            color: #d4d4d4;
+            word-break: break-word;
+        }
+        .info-value-seed {
+            user-select: all;
+            word-break: break-all;
+        }
     </style>
     <script>
         let ws;
         let reconnectAttempts = 0;
         const maxReconnectAttempts = 5;
         let isLoggingOut = false;
+        let infoPollTimer = null;
+        let infoRefreshTimer = null;
+        const infoRefreshKeywords = [
+            'Player connected:',
+            'Player disconnected:',
+            'players online:',
+            'Server started',
+            'Opening level',
+            'Level Name:',
+            'Game mode:',
+            'default game mode'
+        ];
+
+        function renderServerInfo(info) {
+            document.getElementById('info-server-name').textContent = info.serverName || '—';
+            document.getElementById('info-level-name').textContent = info.levelName || '—';
+            document.getElementById('info-game-mode').textContent = info.gameMode || '—';
+            document.getElementById('info-players').textContent = info.playersOnline + ' / ' + info.maxPlayers;
+            document.getElementById('info-world-seed').textContent = info.worldSeed || 'Unavailable';
+            document.getElementById('server-info').classList.remove('hidden');
+        }
+
+        function stopInfoPolling() {
+            if (infoPollTimer !== null) {
+                clearInterval(infoPollTimer);
+                infoPollTimer = null;
+            }
+            if (infoRefreshTimer !== null) {
+                clearTimeout(infoRefreshTimer);
+                infoRefreshTimer = null;
+            }
+        }
+
+        function clearServerInfo() {
+            stopInfoPolling();
+            document.getElementById('server-info').classList.add('hidden');
+            document.getElementById('info-server-name').textContent = '';
+            document.getElementById('info-level-name').textContent = '';
+            document.getElementById('info-game-mode').textContent = '';
+            document.getElementById('info-players').textContent = '';
+            document.getElementById('info-world-seed').textContent = '';
+        }
+
+        function fetchServerInfo() {
+            const authKey = localStorage.getItem('authKey');
+            if (!authKey || isLoggingOut) {
+                return;
+            }
+
+            fetch('/api/info', {
+                headers: { 'X-Auth-Key': authKey }
+            }).then(function(response) {
+                if (response.status === 401) {
+                    clearServerInfo();
+                    return null;
+                }
+                if (!response.ok) {
+                    return null;
+                }
+                return response.json();
+            }).then(function(data) {
+                if (data && !isLoggingOut) {
+                    renderServerInfo(data);
+                }
+            }).catch(function(error) {
+                console.error('Failed to fetch server info:', error);
+            });
+        }
+
+        function startInfoPolling() {
+            stopInfoPolling();
+            infoPollTimer = setInterval(fetchServerInfo, 5000);
+        }
+
+        function scheduleServerInfoRefresh() {
+            if (infoRefreshTimer !== null) {
+                clearTimeout(infoRefreshTimer);
+            }
+            infoRefreshTimer = setTimeout(function() {
+                infoRefreshTimer = null;
+                fetchServerInfo();
+            }, 150);
+        }
+
+        function shouldRefreshServerInfo(line) {
+            return infoRefreshKeywords.some(function(keyword) {
+                return line.indexOf(keyword) !== -1;
+            });
+        }
 
         function setInputEnabled(enabled) {
             document.getElementById('command-input').disabled = !enabled;
@@ -372,6 +601,8 @@ const htmlTemplate = `
                 reconnectAttempts = 0;
                 setInputEnabled(true);
                 updateAuthButton();
+                fetchServerInfo();
+                startInfoPolling();
             };
 
             ws.onclose = function(event) {
@@ -380,6 +611,7 @@ const htmlTemplate = `
                     return;
                 }
 
+                stopInfoPolling();
                 const status = document.getElementById('status');
                 status.textContent = 'Disconnected';
                 status.className = 'status disconnected';
@@ -389,6 +621,7 @@ const htmlTemplate = `
                 // Check if it was an auth error (code 1008 is policy violation)
                 if (event.code === 1008) {
                     localStorage.removeItem('authKey'); // Clear invalid key
+                    clearServerInfo();
                     updateAuthButton();
                     const output = document.getElementById('output');
                     output.innerHTML +=
@@ -413,6 +646,9 @@ const htmlTemplate = `
                 div.textContent = line;
                 output.appendChild(div);
                 output.scrollTop = output.scrollHeight;
+                if (shouldRefreshServerInfo(line)) {
+                    scheduleServerInfoRefresh();
+                }
             };
 
             ws.onerror = function(error) {
@@ -446,6 +682,7 @@ const htmlTemplate = `
 
             const output = document.getElementById('output');
             output.textContent = '';
+            clearServerInfo();
         }
 
         function login() {
@@ -474,6 +711,28 @@ const htmlTemplate = `
         <button id="auth-button" onclick="login()">Login</button>
     </div>
     <h1>Minecraft Server Output</h1>
+    <div id="server-info" class="hidden">
+        <div class="info-card">
+            <div class="info-label">Server Name</div>
+            <div id="info-server-name" class="info-value"></div>
+        </div>
+        <div class="info-card">
+            <div class="info-label">Level Name</div>
+            <div id="info-level-name" class="info-value"></div>
+        </div>
+        <div class="info-card">
+            <div class="info-label">Game Mode</div>
+            <div id="info-game-mode" class="info-value"></div>
+        </div>
+        <div class="info-card">
+            <div class="info-label">Players</div>
+            <div id="info-players" class="info-value"></div>
+        </div>
+        <div class="info-card">
+            <div class="info-label">World Seed</div>
+            <div id="info-world-seed" class="info-value info-value-seed"></div>
+        </div>
+    </div>
     <div id="output"></div>
     <div id="input-container">
         <input type="text" id="command-input" placeholder="Type a command and press Enter">

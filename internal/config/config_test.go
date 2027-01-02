@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -185,6 +186,79 @@ func TestUpdateServerProperties_CustomUdpPortsOverridesDefault(t *testing.T) {
 		"server-port=19135",
 		"server-udp-ports=19135:32000",
 	)
+}
+
+func TestReadServerProperties(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reads full properties", func(t *testing.T) {
+		t.Parallel()
+		tempDir := t.TempDir()
+		writePropertiesFile(t, tempDir, `# comment
+server-name=Survival SMP
+gamemode=creative
+level-name=my_world
+max-players=25
+level-seed=1234567890
+`)
+
+		props, err := configpkg.ReadServerProperties(tempDir)
+		if err != nil {
+			t.Fatalf("ReadServerProperties() error = %v", err)
+		}
+		if props.ServerName != "Survival SMP" {
+			t.Errorf("ServerName = %q; want %q", props.ServerName, "Survival SMP")
+		}
+		if props.Gamemode != "creative" {
+			t.Errorf("Gamemode = %q; want %q", props.Gamemode, "creative")
+		}
+		if props.LevelName != "my_world" {
+			t.Errorf("LevelName = %q; want %q", props.LevelName, "my_world")
+		}
+		if props.MaxPlayers != 25 {
+			t.Errorf("MaxPlayers = %d; want 25", props.MaxPlayers)
+		}
+		if props.LevelSeed != "1234567890" {
+			t.Errorf("LevelSeed = %q; want %q", props.LevelSeed, "1234567890")
+		}
+	})
+
+	t.Run("applies defaults and ignores invalid max-players", func(t *testing.T) {
+		t.Parallel()
+		tempDir := t.TempDir()
+		writePropertiesFile(t, tempDir, `# server-name=Ignored
+max-players=not-a-number
+level-name=
+`)
+
+		props, err := configpkg.ReadServerProperties(tempDir)
+		if err != nil {
+			t.Fatalf("ReadServerProperties() error = %v", err)
+		}
+		if props.ServerName != configpkg.DefaultServerName {
+			t.Errorf("ServerName = %q; want %q", props.ServerName, configpkg.DefaultServerName)
+		}
+		if props.Gamemode != configpkg.DefaultGamemode {
+			t.Errorf("Gamemode = %q; want %q", props.Gamemode, configpkg.DefaultGamemode)
+		}
+		if props.LevelName != configpkg.DefaultLevelName {
+			t.Errorf("LevelName = %q; want %q", props.LevelName, configpkg.DefaultLevelName)
+		}
+		if props.MaxPlayers != configpkg.DefaultMaxPlayers {
+			t.Errorf("MaxPlayers = %d; want %d", props.MaxPlayers, configpkg.DefaultMaxPlayers)
+		}
+		if props.LevelSeed != "" {
+			t.Errorf("LevelSeed = %q; want empty", props.LevelSeed)
+		}
+	})
+
+	t.Run("returns os.ErrNotExist when file missing", func(t *testing.T) {
+		t.Parallel()
+		_, err := configpkg.ReadServerProperties(t.TempDir())
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReadServerProperties() error = %v; want os.ErrNotExist", err)
+		}
+	})
 }
 
 func setEnvMultiple(t *testing.T, pairs ...string) {

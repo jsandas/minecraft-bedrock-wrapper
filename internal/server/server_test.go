@@ -1,10 +1,15 @@
 package server
 
 import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -164,4 +169,157 @@ func TestHandleIndexIncludesAuthButtonBehavior(t *testing.T) {
 	if !strings.Contains(body, "output.textContent = '';") {
 		t.Errorf("Expected index page to clear output on logout")
 	}
+	for _, marker := range []string{
+		`id="server-info"`,
+		`id="info-server-name"`,
+		`id="info-level-name"`,
+		`id="info-game-mode"`,
+		`id="info-players"`,
+		`id="info-world-seed"`,
+		"function fetchServerInfo()",
+		"function clearServerInfo()",
+	} {
+		if !strings.Contains(body, marker) {
+			t.Errorf("Expected index page to include %q", marker)
+		}
+	}
+}
+
+func TestHandleInfo(t *testing.T) {
+	const wantSeed = int64(-7640486809104763367)
+
+	workDir := t.TempDir()
+	props := "server-name=My SMP\ngamemode=creative\nlevel-name=my_world\nmax-players=15\nlevel-seed=fallback-seed\n"
+	if err := os.WriteFile(filepath.Join(workDir, "server.properties"), []byte(props), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	worldDir := filepath.Join(workDir, "worlds", "my_world")
+	if err := os.MkdirAll(worldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(worldDir, "level.dat"), makeTestLevelDat(wantSeed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r := runner.New("echo", "test")
+	srv := New(Config{
+		Runner:  r,
+		AuthKey: "test-key",
+		WorkDir: workDir,
+		Logger:  slog.New(slog.DiscardHandler),
+	})
+	handler := srv.authMiddleware(srv.handleInfo)
+
+	t.Run("rejects missing auth key", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/info", nil)
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d; want %d", rr.Code, http.StatusUnauthorized)
+		}
+	})
+
+	t.Run("rejects wrong auth key", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/info", nil)
+		req.Header.Set("X-Auth-Key", "wrong")
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d; want %d", rr.Code, http.StatusUnauthorized)
+		}
+	})
+
+	t.Run("rejects non-GET method", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/info", nil)
+		req.Header.Set("X-Auth-Key", "test-key")
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if rr.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d; want %d", rr.Code, http.StatusMethodNotAllowed)
+		}
+	})
+
+	t.Run("returns server info with X-Auth-Key header", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/info", nil)
+		req.Header.Set("X-Auth-Key", "test-key")
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d; want %d", rr.Code, http.StatusOK)
+		}
+		if ct := rr.Header().Get("Content-Type"); ct != "application/json" {
+			t.Errorf("Content-Type = %q; want application/json", ct)
+		}
+
+		var got Info
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatalf("unmarshal error: %v", err)
+		}
+		if got.ServerName != "My SMP" || got.GameMode != "Creative" || got.LevelName != "my_world" {
+			t.Errorf("unexpected metadata: %+v", got)
+		}
+		if got.WorldSeed != "-7640486809104763367" {
+			t.Errorf("WorldSeed = %q; want %q", got.WorldSeed, "-7640486809104763367")
+		}
+		if got.PlayersOnline != 0 || got.MaxPlayers != 15 {
+			t.Errorf("players = %d/%d; want 0/15", got.PlayersOnline, got.MaxPlayers)
+		}
+	})
+
+	t.Run("accepts auth query parameter", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/info?auth=test-key", nil)
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d; want %d", rr.Code, http.StatusOK)
+		}
+	})
+
+	t.Run("falls back to level-seed when level.dat missing", func(t *testing.T) {
+		fallbackDir := t.TempDir()
+		fallbackProps := "server-name=Fallback\nlevel-name=no_world\nlevel-seed=987654\n"
+		if err := os.WriteFile(filepath.Join(fallbackDir, "server.properties"), []byte(fallbackProps), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := New(Config{Runner: runner.New("echo"), AuthKey: "test-key", WorkDir: fallbackDir})
+		got := s.collectInfo()
+		if got.WorldSeed != "987654" {
+			t.Errorf("WorldSeed = %q; want %q", got.WorldSeed, "987654")
+		}
+	})
+
+	t.Run("handles empty WorkDir", func(t *testing.T) {
+		s := New(Config{Runner: runner.New("echo"), AuthKey: "test-key"})
+		got := s.collectInfo()
+		if got.ServerName != "Dedicated Server" || got.GameMode != "Survival" || got.MaxPlayers != 10 {
+			t.Errorf("unexpected defaults: %+v", got)
+		}
+		if got.WorldSeed != "" {
+			t.Errorf("WorldSeed = %q; want empty", got.WorldSeed)
+		}
+	})
+}
+
+func makeTestLevelDat(seed int64) []byte {
+	var payload bytes.Buffer
+	payload.WriteByte(10)
+	payload.Write([]byte{0, 0})
+	payload.WriteByte(4)
+	name := "RandomSeed"
+	var nameLen [2]byte
+	binary.LittleEndian.PutUint16(nameLen[:], uint16(len(name)))
+	payload.Write(nameLen[:])
+	payload.WriteString(name)
+	var seedBuf [8]byte
+	binary.LittleEndian.PutUint64(seedBuf[:], uint64(seed))
+	payload.Write(seedBuf[:])
+	payload.WriteByte(0)
+
+	var out bytes.Buffer
+	var hdr [8]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], 10)
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(payload.Len()))
+	out.Write(hdr[:])
+	out.Write(payload.Bytes())
+	return out.Bytes()
 }

@@ -3,7 +3,10 @@
 package integration
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -210,6 +213,30 @@ func expectMessages(t *testing.T, conn *websocket.Conn, messages ...string) {
 	}
 }
 
+func makeIntegrationLevelDat(seed int64) []byte {
+	var payload bytes.Buffer
+	payload.WriteByte(10)
+	payload.Write([]byte{0, 0})
+	payload.WriteByte(4)
+	name := "RandomSeed"
+	var nameLen [2]byte
+	binary.LittleEndian.PutUint16(nameLen[:], uint16(len(name)))
+	payload.Write(nameLen[:])
+	payload.WriteString(name)
+	var seedBuf [8]byte
+	binary.LittleEndian.PutUint64(seedBuf[:], uint64(seed))
+	payload.Write(seedBuf[:])
+	payload.WriteByte(0)
+
+	var out bytes.Buffer
+	var hdr [8]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], 10)
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(payload.Len()))
+	out.Write(hdr[:])
+	out.Write(payload.Bytes())
+	return out.Bytes()
+}
+
 func TestWrapperSubprocess(t *testing.T) {
 	binDir := t.TempDir()
 	wrapper := filepath.Join(binDir, "wrapper")
@@ -246,6 +273,100 @@ func TestWrapperSubprocess(t *testing.T) {
 				t.Errorf("missing %q in properties: %s", line, data)
 			}
 		}
+		send(t, conn, "stop")
+		if err := p.wait(t); err != nil {
+			t.Fatalf("clean child exit: %v; output: %s", err, p.output())
+		}
+	})
+
+	t.Run("server info endpoint and live player count", func(t *testing.T) {
+		const wantSeed = int64(-7640486809104763367)
+		dir := propertiesDir(t)
+		worldDir := filepath.Join(dir, "worlds", "int_world")
+		if err := os.MkdirAll(worldDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(worldDir, "level.dat"), makeIntegrationLevelDat(wantSeed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		addr := freeAddress(t)
+		p := start(t, wrapper, t.TempDir(), []string{
+			"EULA_ACCEPT=true",
+			"MINECRAFT_VERSION=" + minecraftVersion,
+			"CFG_SERVER_NAME=Integration SMP",
+			"CFG_GAMEMODE=creative",
+			"CFG_LEVEL_NAME=int_world",
+			"CFG_MAX_PLAYERS=16",
+			"PORT=19146",
+		},
+			[]string{"--command", fake, "--listen", addr, "--app-dir", dir, "--auth-key", key})
+		waitHealth(t, p, addr, "/health/live", http.StatusOK, `{"status":"alive"}`)
+
+		client := &http.Client{Timeout: time.Second}
+		unauthResp, err := client.Get("http://" + addr + "/api/info")
+		if err != nil {
+			t.Fatal(err)
+		}
+		unauthResp.Body.Close()
+		if unauthResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated /api/info status = %d; want 401", unauthResp.StatusCode)
+		}
+
+		type apiInfo struct {
+			ServerName    string `json:"serverName"`
+			GameMode      string `json:"gameMode"`
+			LevelName     string `json:"levelName"`
+			WorldSeed     string `json:"worldSeed"`
+			PlayersOnline int    `json:"playersOnline"`
+			MaxPlayers    int    `json:"maxPlayers"`
+		}
+		getInfo := func() apiInfo {
+			t.Helper()
+			req, reqErr := http.NewRequest(http.MethodGet, "http://"+addr+"/api/info", nil)
+			if reqErr != nil {
+				t.Fatal(reqErr)
+			}
+			req.Header.Set("X-Auth-Key", key)
+			resp, doErr := client.Do(req)
+			if doErr != nil {
+				t.Fatal(doErr)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("/api/info status = %d; want 200", resp.StatusCode)
+			}
+			var info apiInfo
+			if decErr := json.NewDecoder(resp.Body).Decode(&info); decErr != nil {
+				t.Fatal(decErr)
+			}
+			return info
+		}
+
+		info := getInfo()
+		if info.ServerName != "Integration SMP" || info.GameMode != "Creative" || info.LevelName != "int_world" {
+			t.Errorf("unexpected info metadata: %+v", info)
+		}
+		if info.WorldSeed != "-7640486809104763367" {
+			t.Errorf("WorldSeed = %q; want %q", info.WorldSeed, "-7640486809104763367")
+		}
+		if info.PlayersOnline != 0 || info.MaxPlayers != 16 {
+			t.Errorf("players = %d/%d; want 0/16", info.PlayersOnline, info.MaxPlayers)
+		}
+
+		conn := connect(t, addr, key, http.StatusSwitchingProtocols)
+		send(t, conn, "join Alice")
+		expectMessages(t, conn, "[2025-07-15 03:40:12:123 INFO] Player connected: Alice, xuid: 1001")
+		if got := getInfo().PlayersOnline; got != 1 {
+			t.Errorf("after join, PlayersOnline = %d; want 1", got)
+		}
+
+		send(t, conn, "leave Alice")
+		expectMessages(t, conn, "[2025-07-15 03:45:00:456 INFO] Player disconnected: Alice, xuid: 1001")
+		if got := getInfo().PlayersOnline; got != 0 {
+			t.Errorf("after leave, PlayersOnline = %d; want 0", got)
+		}
+
 		send(t, conn, "stop")
 		if err := p.wait(t); err != nil {
 			t.Fatalf("clean child exit: %v; output: %s", err, p.output())
