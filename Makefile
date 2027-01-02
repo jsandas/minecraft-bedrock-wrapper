@@ -69,7 +69,19 @@ fmt:
 	gofmt -s -w .
 
 # Run all code quality checks
-quality: fmt-check go-mod-tidy lint
+quality: fmt-check go-mod-tidy lint security
+
+# Run security checks with gosec
+security:
+	@gosec ./...
+
+# Install gosec and run security checks
+security-install:
+	@if ! command -v gosec >/dev/null 2>&1; then \
+		echo "Installing gosec..."; \
+		go install github.com/securego/gosec/v2/cmd/gosec@latest; \
+	fi
+	@gosec ./...
 	@echo "All code quality checks passed!"
 
 # Run example
@@ -94,6 +106,8 @@ help:
 	@echo "  fmt-check           - Check code formatting"
 	@echo "  fmt                 - Format code with gofmt"
 	@echo "  go-mod-tidy         - Check if go.mod is tidy"
+	@echo "  security            - Run security checks with gosec"
+	@echo "  security-install    - Install gosec and run security checks"
 	@echo ""
 	@echo "Other:"
 	@echo "  example             - Run the example"
