@@ -91,4 +91,52 @@ func TestParseOutputLine(t *testing.T) {
 			t.Fatalf("GameMode = %q; want %q", got, "Adventure")
 		}
 	})
+
+	t.Run("rejects false positives in chat, errors, and non-prefixed text", func(t *testing.T) {
+		t.Parallel()
+		r := New("echo")
+		r.parseOutputLine("[CHAT] Steve: Player connected: Foo")
+		r.parseOutputLine("[2025-07-15 03:40:01:000 INFO] <Steve> Player connected: Foo")
+		r.parseOutputLine("[2025-07-15 03:40:01:000 INFO] [CHAT] Steve: Player connected: Foo")
+		r.parseOutputLine("[ERR] Player connected: Fake")
+		r.parseOutputLine("Some prefix Level Name: bogus")
+
+		got := r.RuntimeInfo()
+		if got.PlayersOnline != 0 {
+			t.Errorf("PlayersOnline = %d; want 0", got.PlayersOnline)
+		}
+		if got.LevelName != "" {
+			t.Errorf("LevelName = %q; want empty", got.LevelName)
+		}
+	})
+
+	t.Run("resyncs player set from list follow-up names", func(t *testing.T) {
+		t.Parallel()
+		r := New("echo")
+		r.parseOutputLine("There are 2/10 players online:")
+		r.parseOutputLine("Steve, Alex")
+
+		got := r.RuntimeInfo()
+		if got.PlayersOnline != 2 || got.MaxPlayers != 10 {
+			t.Fatalf("got %d/%d; want 2/10", got.PlayersOnline, got.MaxPlayers)
+		}
+
+		// Disconnect Steve by xuid removes the name-keyed entry cleanly.
+		r.parseOutputLine("[2025-07-15 03:45:00:000 INFO] Player disconnected: Steve, xuid: 1001")
+		if got := r.RuntimeInfo().PlayersOnline; got != 1 {
+			t.Fatalf("after Steve disconnect, PlayersOnline = %d; want 1", got)
+		}
+
+		// Duplicate disconnect must not decrement further.
+		r.parseOutputLine("[2025-07-15 03:45:01:000 INFO] Player disconnected: Steve, xuid: 1001")
+		if got := r.RuntimeInfo().PlayersOnline; got != 1 {
+			t.Fatalf("after duplicate Steve disconnect, PlayersOnline = %d; want 1", got)
+		}
+
+		// Connect Alex with xuid upgrades name:Alex -> xuid:1002 without double-counting.
+		r.parseOutputLine("[2025-07-15 03:45:02:000 INFO] Player connected: Alex, xuid: 1002")
+		if got := r.RuntimeInfo().PlayersOnline; got != 1 {
+			t.Fatalf("after Alex xuid connect, PlayersOnline = %d; want 1", got)
+		}
+	})
 }

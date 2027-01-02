@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 
@@ -247,7 +248,7 @@ func eulaAccepted() bool {
 
 func resolveWorkDir(appDir string) (string, error) {
 	if appDir != "" {
-		return appDir, nil
+		return filepath.Abs(appDir)
 	}
 
 	return os.Getwd()

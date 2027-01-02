@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gorilla/websocket"
 
@@ -39,6 +40,53 @@ type Info struct {
 	MaxPlayers    int    `json:"maxPlayers"`
 }
 
+// fileStamp captures minimal file metadata for cache invalidation.
+type fileStamp struct {
+	exists  bool
+	modTime time.Time
+	size    int64
+}
+
+func (s fileStamp) equal(other fileStamp) bool {
+	if s.exists != other.exists {
+		return false
+	}
+	if !s.exists {
+		return true
+	}
+	return s.size == other.size && s.modTime.Equal(other.modTime)
+}
+
+func statFileStamp(root *os.Root, relPath string) (fileStamp, error) {
+	fi, err := root.Stat(relPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fileStamp{}, nil
+		}
+		return fileStamp{}, err
+	}
+	return fileStamp{
+		exists:  true,
+		modTime: fi.ModTime(),
+		size:    fi.Size(),
+	}, nil
+}
+
+// infoCache caches disk reads for server.properties and world seed keyed by file metadata.
+type infoCache struct {
+	propsLoaded  bool
+	propsModTime time.Time
+	propsSize    int64
+	props        config.ServerProperties
+
+	seedLoaded        bool
+	seedWorldDir      string
+	seedPrimaryStamp  fileStamp
+	seedFallbackStamp fileStamp
+	seedValue         string
+	lastSeedWarnKey   string
+}
+
 // Server handles the HTTP endpoints and web UI.
 type Server struct {
 	runner             *runner.Runner
@@ -48,6 +96,8 @@ type Server struct {
 	authKey            string   // Pre-shared key for authentication
 	allowedOriginHosts []string // Allowed websocket origin hosts.
 	workDir            string
+	infoCacheMu        sync.Mutex
+	infoCache          infoCache
 	logger             *slog.Logger
 }
 
@@ -98,7 +148,7 @@ func (s *Server) Start(addr string) error {
 	mux.HandleFunc("/", s.handleIndex)
 
 	// Protected routes with auth middleware.
-	mux.HandleFunc("/ws", s.authMiddleware(s.handleWebSocket))
+	mux.HandleFunc("/ws", s.wsAuthMiddleware(s.handleWebSocket))
 	mux.HandleFunc("/api/info", s.authMiddleware(s.handleInfo))
 
 	server := &http.Server{
@@ -288,15 +338,12 @@ func (s *Server) collectInfo() Info {
 
 	var fallbackSeed string
 	if s.workDir != "" {
-		props, err := config.ReadServerProperties(s.workDir)
-		if err == nil {
+		if props, ok := s.cachedServerProperties(); ok {
 			info.ServerName = props.ServerName
 			info.GameMode = props.Gamemode
 			info.LevelName = props.LevelName
 			info.MaxPlayers = props.MaxPlayers
 			fallbackSeed = props.LevelSeed
-		} else if !errors.Is(err, os.ErrNotExist) {
-			s.logger.Warn("Failed to read server properties for info endpoint", "err", err)
 		}
 	}
 
@@ -323,12 +370,7 @@ func (s *Server) collectInfo() Info {
 			worldDir = filepath.Join("worlds", info.LevelName)
 		}
 		if worldDir != "" {
-			seed, err := config.ReadWorldSeed(s.workDir, worldDir)
-			if err == nil {
-				info.WorldSeed = strconv.FormatInt(seed, 10)
-			} else if !errors.Is(err, os.ErrNotExist) {
-				s.logger.Warn("Failed to read world seed", "worldDir", worldDir, "err", err)
-			}
+			info.WorldSeed = s.cachedWorldSeed(worldDir)
 		}
 		if info.WorldSeed == "" && fallbackSeed != "" {
 			info.WorldSeed = fallbackSeed
@@ -338,17 +380,172 @@ func (s *Server) collectInfo() Info {
 	return info
 }
 
+func (s *Server) cachedServerProperties() (config.ServerProperties, bool) {
+	cleanAppDir, err := filepath.Abs(s.workDir)
+	if err != nil {
+		s.logger.Warn("Failed to resolve app directory for server properties", "err", err)
+		return config.ServerProperties{}, false
+	}
+
+	root, err := os.OpenRoot(cleanAppDir)
+	if err != nil {
+		s.logger.Warn("Failed to open app directory for server properties", "err", err)
+		return config.ServerProperties{}, false
+	}
+	defer root.Close()
+
+	fi, err := root.Stat("server.properties")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.infoCacheMu.Lock()
+			s.infoCache.propsLoaded = false
+			s.infoCacheMu.Unlock()
+			return config.ServerProperties{}, false
+		}
+		s.logger.Warn("Failed to stat server properties for info endpoint", "err", err)
+		return config.ServerProperties{}, false
+	}
+
+	s.infoCacheMu.Lock()
+	if s.infoCache.propsLoaded && fi.ModTime().Equal(s.infoCache.propsModTime) && fi.Size() == s.infoCache.propsSize {
+		cached := s.infoCache.props
+		s.infoCacheMu.Unlock()
+		return cached, true
+	}
+	s.infoCacheMu.Unlock()
+
+	props, err := config.ReadServerProperties(cleanAppDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("Failed to read server properties for info endpoint", "err", err)
+		}
+		return config.ServerProperties{}, false
+	}
+
+	s.infoCacheMu.Lock()
+	s.infoCache.propsLoaded = true
+	s.infoCache.propsModTime = fi.ModTime()
+	s.infoCache.propsSize = fi.Size()
+	s.infoCache.props = props
+	s.infoCacheMu.Unlock()
+	return props, true
+}
+
+func (s *Server) cachedWorldSeed(worldDir string) string {
+	cleanAppDir, err := filepath.Abs(s.workDir)
+	if err != nil {
+		s.logSeedWarningOnce(worldDir, err)
+		return ""
+	}
+
+	relWorldDir := worldDir
+	if filepath.IsAbs(relWorldDir) {
+		rel, relErr := filepath.Rel(cleanAppDir, filepath.Clean(relWorldDir))
+		if relErr != nil {
+			s.logSeedWarningOnce(worldDir, relErr)
+			return ""
+		}
+		relWorldDir = rel
+	}
+	relWorldDir = filepath.Clean(relWorldDir)
+
+	root, err := os.OpenRoot(cleanAppDir)
+	if err != nil {
+		s.logSeedWarningOnce(worldDir, err)
+		return ""
+	}
+	defer root.Close()
+
+	primaryStamp, primaryStatErr := statFileStamp(root, filepath.Join(relWorldDir, "level.dat"))
+	if primaryStatErr != nil {
+		s.infoCacheMu.Lock()
+		s.infoCache.seedLoaded = false
+		s.infoCacheMu.Unlock()
+		s.logSeedWarningOnce(worldDir, primaryStatErr)
+		return ""
+	}
+	fallbackStamp, fallbackStatErr := statFileStamp(root, filepath.Join(relWorldDir, "level.dat_old"))
+	if fallbackStatErr != nil {
+		s.infoCacheMu.Lock()
+		s.infoCache.seedLoaded = false
+		s.infoCacheMu.Unlock()
+		s.logSeedWarningOnce(worldDir, fallbackStatErr)
+		return ""
+	}
+	if !primaryStamp.exists && !fallbackStamp.exists {
+		s.infoCacheMu.Lock()
+		s.infoCache.seedLoaded = false
+		s.infoCache.lastSeedWarnKey = ""
+		s.infoCacheMu.Unlock()
+		return ""
+	}
+
+	s.infoCacheMu.Lock()
+	if s.infoCache.seedLoaded &&
+		s.infoCache.seedWorldDir == relWorldDir &&
+		s.infoCache.seedPrimaryStamp.equal(primaryStamp) &&
+		s.infoCache.seedFallbackStamp.equal(fallbackStamp) {
+		cached := s.infoCache.seedValue
+		s.infoCacheMu.Unlock()
+		return cached
+	}
+	s.infoCacheMu.Unlock()
+
+	seed, err := config.ReadWorldSeed(cleanAppDir, relWorldDir)
+	seedStr := ""
+	switch {
+	case err == nil:
+		seedStr = strconv.FormatInt(seed, 10)
+		s.infoCacheMu.Lock()
+		s.infoCache.lastSeedWarnKey = ""
+		s.infoCacheMu.Unlock()
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, config.ErrSeedNotFound):
+		s.infoCacheMu.Lock()
+		s.infoCache.lastSeedWarnKey = ""
+		s.infoCacheMu.Unlock()
+	default:
+		s.logSeedWarningOnce(worldDir, err)
+	}
+
+	s.infoCacheMu.Lock()
+	s.infoCache.seedLoaded = true
+	s.infoCache.seedWorldDir = relWorldDir
+	s.infoCache.seedPrimaryStamp = primaryStamp
+	s.infoCache.seedFallbackStamp = fallbackStamp
+	s.infoCache.seedValue = seedStr
+	s.infoCacheMu.Unlock()
+	return seedStr
+}
+
+func (s *Server) logSeedWarningOnce(worldDir string, err error) {
+	warnKey := worldDir + "|" + err.Error()
+	s.infoCacheMu.Lock()
+	if s.infoCache.lastSeedWarnKey == warnKey {
+		s.infoCacheMu.Unlock()
+		return
+	}
+	s.infoCache.lastSeedWarnKey = warnKey
+	s.infoCacheMu.Unlock()
+	s.logger.Warn("Failed to read world seed", "worldDir", worldDir, "err", err)
+}
+
 func formatGameMode(mode string) string {
 	trimmed := strings.TrimSpace(mode)
 	switch strings.ToLower(trimmed) {
+	case "":
+		return ""
 	case "0", "survival":
 		return "Survival"
 	case "1", "creative":
 		return "Creative"
 	case "2", "adventure":
 		return "Adventure"
+	case "6", "spectator":
+		return "Spectator"
 	default:
-		return trimmed
+		runes := []rune(strings.ToLower(trimmed))
+		runes[0] = unicode.ToUpper(runes[0])
+		return string(runes)
 	}
 }
 

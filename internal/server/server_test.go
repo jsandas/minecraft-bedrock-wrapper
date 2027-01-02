@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -266,12 +267,12 @@ func TestHandleInfo(t *testing.T) {
 		}
 	})
 
-	t.Run("accepts auth query parameter", func(t *testing.T) {
+	t.Run("rejects auth query parameter", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/info?auth=test-key", nil)
 		rr := httptest.NewRecorder()
 		handler(rr, req)
-		if rr.Code != http.StatusOK {
-			t.Fatalf("status = %d; want %d", rr.Code, http.StatusOK)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d; want %d", rr.Code, http.StatusUnauthorized)
 		}
 	})
 
@@ -296,6 +297,198 @@ func TestHandleInfo(t *testing.T) {
 		}
 		if got.WorldSeed != "" {
 			t.Errorf("WorldSeed = %q; want empty", got.WorldSeed)
+		}
+	})
+}
+
+func TestWSAuthMiddlewareAllowsQueryParam(t *testing.T) {
+	srv := New(Config{Runner: runner.New("echo"), AuthKey: "test-key"})
+	handler := srv.wsAuthMiddleware(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/ws?auth=test-key", nil)
+	rr := httptest.NewRecorder()
+	handler(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d; want %d", rr.Code, http.StatusOK)
+	}
+}
+
+func TestFormatGameMode(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"0", "Survival"},
+		{"survival", "Survival"},
+		{"1", "Creative"},
+		{"CREATIVE", "Creative"},
+		{"2", "Adventure"},
+		{"adventure", "Adventure"},
+		{"6", "Spectator"},
+		{"spectator", "Spectator"},
+		{"hardcore", "Hardcore"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := formatGameMode(tc.in); got != tc.want {
+			t.Errorf("formatGameMode(%q) = %q; want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCollectInfoCachingAndWarningDedup(t *testing.T) {
+	t.Run("caches seed and refreshes when level.dat changes", func(t *testing.T) {
+		workDir := t.TempDir()
+		props := "server-name=Cache Test\nlevel-name=w\n"
+		if err := os.WriteFile(filepath.Join(workDir, "server.properties"), []byte(props), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		worldDir := filepath.Join(workDir, "worlds", "w")
+		if err := os.MkdirAll(worldDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		levelDatPath := filepath.Join(worldDir, "level.dat")
+		if err := os.WriteFile(levelDatPath, makeTestLevelDat(111), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := New(Config{Runner: runner.New("echo"), AuthKey: "k", WorkDir: workDir})
+		if got := srv.collectInfo().WorldSeed; got != "111" {
+			t.Fatalf("first WorldSeed = %q; want 111", got)
+		}
+
+		// Update level.dat with a strictly newer mtime so stat detects the change.
+		if err := os.WriteFile(levelDatPath, makeTestLevelDat(222), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(2 * time.Second)
+		if err := os.Chtimes(levelDatPath, future, future); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := srv.collectInfo().WorldSeed; got != "222" {
+			t.Fatalf("updated WorldSeed = %q; want 222", got)
+		}
+	})
+
+	t.Run("deduplicates corrupt level.dat warnings and silences missing seed", func(t *testing.T) {
+		workDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(workDir, "server.properties"), []byte("level-name=w\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		worldDir := filepath.Join(workDir, "worlds", "w")
+		if err := os.MkdirAll(worldDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		levelDatPath := filepath.Join(worldDir, "level.dat")
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		srv := New(Config{Runner: runner.New("echo"), AuthKey: "k", WorkDir: workDir, Logger: logger})
+
+		// Missing level.dat: 0 warnings.
+		_ = srv.collectInfo()
+		_ = srv.collectInfo()
+		if logBuf.Len() != 0 {
+			t.Fatalf("expected 0 warnings for missing level.dat, got: %s", logBuf.String())
+		}
+
+		// Corrupt level.dat: only 1 warning across multiple polls.
+		if err := os.WriteFile(levelDatPath, []byte("corrupt-data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = srv.collectInfo()
+		_ = srv.collectInfo()
+		_ = srv.collectInfo()
+		if count := strings.Count(logBuf.String(), "Failed to read world seed"); count != 1 {
+			t.Fatalf("expected 1 warning for corrupt level.dat, got %d: %s", count, logBuf.String())
+		}
+
+		// Valid compound without RandomSeed: no new warnings.
+		var payload bytes.Buffer
+		payload.Write([]byte{10, 0, 0, 0})
+		var noSeed bytes.Buffer
+		var hdr [8]byte
+		binary.LittleEndian.PutUint32(hdr[0:4], 10)
+		binary.LittleEndian.PutUint32(hdr[4:8], uint32(payload.Len()))
+		noSeed.Write(hdr[:])
+		noSeed.Write(payload.Bytes())
+		if err := os.WriteFile(levelDatPath, noSeed.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(2 * time.Second)
+		if err := os.Chtimes(levelDatPath, future, future); err != nil {
+			t.Fatal(err)
+		}
+		logBuf.Reset()
+		_ = srv.collectInfo()
+		_ = srv.collectInfo()
+		if logBuf.Len() != 0 {
+			t.Fatalf("expected 0 warnings for ErrSeedNotFound, got: %s", logBuf.String())
+		}
+	})
+
+	t.Run("invalidates cache when level.dat_old changes under corrupt level.dat", func(t *testing.T) {
+		workDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(workDir, "server.properties"), []byte("level-name=w\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		worldDir := filepath.Join(workDir, "worlds", "w")
+		if err := os.MkdirAll(worldDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(worldDir, "level.dat"), []byte("corrupt-primary"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldPath := filepath.Join(worldDir, "level.dat_old")
+		if err := os.WriteFile(oldPath, makeTestLevelDat(333), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := New(Config{Runner: runner.New("echo"), AuthKey: "k", WorkDir: workDir})
+		if got := srv.collectInfo().WorldSeed; got != "333" {
+			t.Fatalf("first fallback WorldSeed = %q; want 333", got)
+		}
+
+		if err := os.WriteFile(oldPath, makeTestLevelDat(444), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(2 * time.Second)
+		if err := os.Chtimes(oldPath, future, future); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := srv.collectInfo().WorldSeed; got != "444" {
+			t.Fatalf("updated fallback WorldSeed = %q; want 444", got)
+		}
+	})
+
+	t.Run("logs warning when level.dat missing and level.dat_old corrupt", func(t *testing.T) {
+		workDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(workDir, "server.properties"), []byte("level-name=w\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		worldDir := filepath.Join(workDir, "worlds", "w")
+		if err := os.MkdirAll(worldDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(worldDir, "level.dat_old"), []byte("corrupt-old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		srv := New(Config{Runner: runner.New("echo"), AuthKey: "k", WorkDir: workDir, Logger: logger})
+
+		if got := srv.collectInfo().WorldSeed; got != "" {
+			t.Fatalf("WorldSeed = %q; want empty", got)
+		}
+		if count := strings.Count(logBuf.String(), "Failed to read world seed"); count != 1 {
+			t.Fatalf("expected 1 warning for corrupt level.dat_old, got %d: %s", count, logBuf.String())
 		}
 	})
 }

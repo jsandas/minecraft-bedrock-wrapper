@@ -1,3 +1,4 @@
+# Local testing configuration only. Replace AUTH_KEY with a strong secret before deploying.
 services:
   server:
     build:
@@ -5,7 +6,7 @@ services:
     image: minecraft-bedrock
     environment:
       EULA_ACCEPT: "true"
-      AUTH_KEY: "supersecret"
+      AUTH_KEY: "supersecret"  # Local testing only; change for non-local use.
       PORT: "19132"
       CFG_SERVER_NAME: test_server
       CFG_GAMEMODE: creative

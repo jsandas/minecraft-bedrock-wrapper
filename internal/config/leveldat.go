@@ -39,12 +39,15 @@ func ReadWorldSeed(appDir, worldDir string) (int64, error) {
 		return 0, fmt.Errorf("appDir and worldDir must be non-empty")
 	}
 
-	cleanAppDir := filepath.Clean(appDir)
+	cleanAppDir, err := filepath.Abs(appDir)
+	if err != nil {
+		return 0, fmt.Errorf("resolving app directory: %w", err)
+	}
 	relWorldDir := worldDir
 	if filepath.IsAbs(relWorldDir) {
-		rel, err := filepath.Rel(cleanAppDir, filepath.Clean(relWorldDir))
-		if err != nil {
-			return 0, fmt.Errorf("resolving world directory: %w", err)
+		rel, relErr := filepath.Rel(cleanAppDir, filepath.Clean(relWorldDir))
+		if relErr != nil {
+			return 0, fmt.Errorf("resolving world directory: %w", relErr)
 		}
 		relWorldDir = rel
 	}
@@ -63,8 +66,12 @@ func ReadWorldSeed(appDir, worldDir string) (int64, error) {
 	}
 
 	fallbackPath := filepath.Join(relWorldDir, "level.dat_old")
-	if seed, fallbackErr := readSeedFile(root, fallbackPath); fallbackErr == nil {
+	seed, fallbackErr := readSeedFile(root, fallbackPath)
+	if fallbackErr == nil {
 		return seed, nil
+	}
+	if errors.Is(primaryErr, os.ErrNotExist) && !errors.Is(fallbackErr, os.ErrNotExist) {
+		return 0, fallbackErr
 	}
 
 	return 0, primaryErr

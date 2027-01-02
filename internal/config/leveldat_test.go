@@ -241,6 +241,55 @@ func TestReadWorldSeed(t *testing.T) {
 		}
 	})
 
+	t.Run("missing level.dat with corrupt level.dat_old surfaces fallback error", func(t *testing.T) {
+		t.Parallel()
+		appDir := t.TempDir()
+		worldDir := filepath.Join(appDir, "worlds", "corrupt_old")
+		if err := os.MkdirAll(worldDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(worldDir, "level.dat_old"), []byte("corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := configpkg.ReadWorldSeed(appDir, "worlds/corrupt_old")
+		if err == nil {
+			t.Fatal("ReadWorldSeed() error = nil; want fallback parse error")
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReadWorldSeed() error = %v; should not mask corrupt level.dat_old as os.ErrNotExist", err)
+		}
+	})
+
+	t.Run("resolves relative appDir with absolute worldDir", func(t *testing.T) {
+		t.Parallel()
+		appDir := t.TempDir()
+		worldDir := filepath.Join(appDir, "worlds", "rel_world")
+		if err := os.MkdirAll(worldDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(worldDir, "level.dat"), buildLevelDat(t, true, wantSeed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		relAppDir, err := filepath.Rel(wd, appDir)
+		if err != nil {
+			t.Fatalf("filepath.Rel failed: %v", err)
+		}
+
+		got, err := configpkg.ReadWorldSeed(relAppDir, worldDir)
+		if err != nil {
+			t.Fatalf("ReadWorldSeed(%q, %q) error = %v", relAppDir, worldDir, err)
+		}
+		if got != wantSeed {
+			t.Fatalf("ReadWorldSeed() = %d; want %d", got, wantSeed)
+		}
+	})
+
 	t.Run("rejects path traversal", func(t *testing.T) {
 		t.Parallel()
 		appDir := t.TempDir()
