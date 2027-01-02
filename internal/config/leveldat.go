@@ -144,7 +144,11 @@ func parseNBTRandomSeed(payload []byte) (int64, error) {
 			if err != nil {
 				return 0, fmt.Errorf("reading RandomSeed value: %w", err)
 			}
-			return int64(binary.LittleEndian.Uint64(payload[off:valEnd])), nil
+			var seed int64
+			if _, err := binary.Decode(payload[off:valEnd], binary.LittleEndian, &seed); err != nil {
+				return 0, fmt.Errorf("decoding RandomSeed value: %w", err)
+			}
+			return seed, nil
 		}
 
 		valEnd, err := skipNBTValue(tagType, payload, off, 1)
@@ -195,7 +199,10 @@ func skipNBTValue(tagType byte, buf []byte, off, depth int) (int, error) {
 			return 0, err
 		}
 		elemType := buf[off]
-		count := int32(binary.LittleEndian.Uint32(buf[off+1 : hdrEnd]))
+		var count int32
+		if _, err := binary.Decode(buf[off+1:hdrEnd], binary.LittleEndian, &count); err != nil {
+			return 0, fmt.Errorf("decoding NBT list length: %w", err)
+		}
 		if count < 0 {
 			return 0, fmt.Errorf("negative NBT list length %d", count)
 		}
@@ -241,7 +248,10 @@ func skipNBTArray(buf []byte, off, elemSize int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	count := int32(binary.LittleEndian.Uint32(buf[off:hdrEnd]))
+	var count int32
+	if _, err := binary.Decode(buf[off:hdrEnd], binary.LittleEndian, &count); err != nil {
+		return 0, fmt.Errorf("decoding NBT array length: %w", err)
+	}
 	if count < 0 {
 		return 0, fmt.Errorf("negative NBT array length %d", count)
 	}
