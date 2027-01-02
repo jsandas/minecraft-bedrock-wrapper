@@ -1,16 +1,23 @@
 package server
 
 import (
+	"encoding/json"
+	"errors"
 	"html/template"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gorilla/websocket"
 
+	"github.com/jsandas/bedrock-server/internal/config"
 	"github.com/jsandas/bedrock-server/internal/runner"
 )
 
@@ -23,6 +30,63 @@ const (
 	outputLimit       = 1000
 )
 
+// Info represents the server metadata returned by /api/info.
+type Info struct {
+	ServerName    string `json:"serverName"`
+	GameMode      string `json:"gameMode"`
+	LevelName     string `json:"levelName"`
+	WorldSeed     string `json:"worldSeed"`
+	PlayersOnline int    `json:"playersOnline"`
+	MaxPlayers    int    `json:"maxPlayers"`
+}
+
+// fileStamp captures minimal file metadata for cache invalidation.
+type fileStamp struct {
+	exists  bool
+	modTime time.Time
+	size    int64
+}
+
+func (s fileStamp) equal(other fileStamp) bool {
+	if s.exists != other.exists {
+		return false
+	}
+	if !s.exists {
+		return true
+	}
+	return s.size == other.size && s.modTime.Equal(other.modTime)
+}
+
+func statFileStamp(root *os.Root, relPath string) (fileStamp, error) {
+	fi, err := root.Stat(relPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fileStamp{}, nil
+		}
+		return fileStamp{}, err
+	}
+	return fileStamp{
+		exists:  true,
+		modTime: fi.ModTime(),
+		size:    fi.Size(),
+	}, nil
+}
+
+// infoCache caches disk reads for server.properties and world seed keyed by file metadata.
+type infoCache struct {
+	propsLoaded  bool
+	propsModTime time.Time
+	propsSize    int64
+	props        config.ServerProperties
+
+	seedLoaded        bool
+	seedWorldDir      string
+	seedPrimaryStamp  fileStamp
+	seedFallbackStamp fileStamp
+	seedValue         string
+	lastSeedWarnKey   string
+}
+
 // Server handles the HTTP endpoints and web UI.
 type Server struct {
 	runner             *runner.Runner
@@ -31,6 +95,9 @@ type Server struct {
 	outputBuffer       []string
 	authKey            string   // Pre-shared key for authentication
 	allowedOriginHosts []string // Allowed websocket origin hosts.
+	workDir            string
+	infoCacheMu        sync.Mutex
+	infoCache          infoCache
 	logger             *slog.Logger
 }
 
@@ -39,25 +106,27 @@ type Config struct {
 	Runner             *runner.Runner
 	AuthKey            string
 	AllowedOriginHosts []string
+	WorkDir            string
 	Logger             *slog.Logger
 }
 
 // New creates a new Server instance.
-func New(config Config) *Server {
-	if len(config.AllowedOriginHosts) == 0 {
-		config.AllowedOriginHosts = []string{"localhost", "127.0.0.1", "::1"}
+func New(cfg Config) *Server {
+	if len(cfg.AllowedOriginHosts) == 0 {
+		cfg.AllowedOriginHosts = []string{"localhost", "127.0.0.1", "::1"}
 	}
 
-	if config.Logger == nil {
-		config.Logger = slog.New(slog.DiscardHandler)
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 
 	srv := &Server{
-		runner:             config.Runner,
+		runner:             cfg.Runner,
 		connections:        make(map[*websocket.Conn]bool),
-		authKey:            config.AuthKey,
-		allowedOriginHosts: config.AllowedOriginHosts,
-		logger:             config.Logger,
+		authKey:            cfg.AuthKey,
+		allowedOriginHosts: cfg.AllowedOriginHosts,
+		workDir:            cfg.WorkDir,
+		logger:             cfg.Logger,
 	}
 
 	// Start goroutine to handle runner output
@@ -79,7 +148,8 @@ func (s *Server) Start(addr string) error {
 	mux.HandleFunc("/", s.handleIndex)
 
 	// Protected routes with auth middleware.
-	mux.HandleFunc("/ws", s.authMiddleware(s.handleWebSocket))
+	mux.HandleFunc("/ws", s.wsAuthMiddleware(s.handleWebSocket))
+	mux.HandleFunc("/api/info", s.authMiddleware(s.handleInfo))
 
 	server := &http.Server{
 		Addr:              addr,
@@ -244,6 +314,241 @@ func (s *Server) handleReadiness(w http.ResponseWriter, _ *http.Request) {
 	}
 }
 
+func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	info := s.collectInfo()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(info); err != nil {
+		s.logger.WarnContext(r.Context(), "Failed to encode server info response", "err", err)
+	}
+}
+
+func (s *Server) collectInfo() Info {
+	info := Info{
+		ServerName: config.DefaultServerName,
+		GameMode:   config.DefaultGamemode,
+		LevelName:  config.DefaultLevelName,
+		MaxPlayers: config.DefaultMaxPlayers,
+	}
+
+	var fallbackSeed string
+	if s.workDir != "" {
+		if props, ok := s.cachedServerProperties(); ok {
+			info.ServerName = props.ServerName
+			info.GameMode = props.Gamemode
+			info.LevelName = props.LevelName
+			info.MaxPlayers = props.MaxPlayers
+			fallbackSeed = props.LevelSeed
+		}
+	}
+
+	var worldDir string
+	if s.runner != nil {
+		rt := s.runner.RuntimeInfo()
+		info.PlayersOnline = rt.PlayersOnline
+		if rt.MaxPlayers > 0 {
+			info.MaxPlayers = rt.MaxPlayers
+		}
+		if rt.LevelName != "" {
+			info.LevelName = rt.LevelName
+		}
+		if rt.GameMode != "" {
+			info.GameMode = rt.GameMode
+		}
+		worldDir = rt.WorldDir
+	}
+
+	info.GameMode = formatGameMode(info.GameMode)
+
+	if s.workDir != "" {
+		if worldDir == "" && info.LevelName != "" {
+			worldDir = filepath.Join("worlds", info.LevelName)
+		}
+		if worldDir != "" {
+			info.WorldSeed = s.cachedWorldSeed(worldDir)
+		}
+		if info.WorldSeed == "" && fallbackSeed != "" {
+			info.WorldSeed = fallbackSeed
+		}
+	}
+
+	return info
+}
+
+func (s *Server) cachedServerProperties() (config.ServerProperties, bool) {
+	cleanAppDir, err := filepath.Abs(s.workDir)
+	if err != nil {
+		s.logger.Warn("Failed to resolve app directory for server properties", "err", err)
+		return config.ServerProperties{}, false
+	}
+
+	root, err := os.OpenRoot(cleanAppDir)
+	if err != nil {
+		s.logger.Warn("Failed to open app directory for server properties", "err", err)
+		return config.ServerProperties{}, false
+	}
+	defer root.Close()
+
+	fi, err := root.Stat("server.properties")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.infoCacheMu.Lock()
+			s.infoCache.propsLoaded = false
+			s.infoCacheMu.Unlock()
+			return config.ServerProperties{}, false
+		}
+		s.logger.Warn("Failed to stat server properties for info endpoint", "err", err)
+		return config.ServerProperties{}, false
+	}
+
+	s.infoCacheMu.Lock()
+	if s.infoCache.propsLoaded && fi.ModTime().Equal(s.infoCache.propsModTime) && fi.Size() == s.infoCache.propsSize {
+		cached := s.infoCache.props
+		s.infoCacheMu.Unlock()
+		return cached, true
+	}
+	s.infoCacheMu.Unlock()
+
+	props, err := config.ReadServerProperties(cleanAppDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("Failed to read server properties for info endpoint", "err", err)
+		}
+		return config.ServerProperties{}, false
+	}
+
+	s.infoCacheMu.Lock()
+	s.infoCache.propsLoaded = true
+	s.infoCache.propsModTime = fi.ModTime()
+	s.infoCache.propsSize = fi.Size()
+	s.infoCache.props = props
+	s.infoCacheMu.Unlock()
+	return props, true
+}
+
+func (s *Server) cachedWorldSeed(worldDir string) string {
+	cleanAppDir, err := filepath.Abs(s.workDir)
+	if err != nil {
+		s.logSeedWarningOnce(worldDir, err)
+		return ""
+	}
+
+	relWorldDir := worldDir
+	if filepath.IsAbs(relWorldDir) {
+		rel, relErr := filepath.Rel(cleanAppDir, filepath.Clean(relWorldDir))
+		if relErr != nil {
+			s.logSeedWarningOnce(worldDir, relErr)
+			return ""
+		}
+		relWorldDir = rel
+	}
+	relWorldDir = filepath.Clean(relWorldDir)
+
+	root, err := os.OpenRoot(cleanAppDir)
+	if err != nil {
+		s.logSeedWarningOnce(worldDir, err)
+		return ""
+	}
+	defer root.Close()
+
+	primaryStamp, primaryStatErr := statFileStamp(root, filepath.Join(relWorldDir, "level.dat"))
+	if primaryStatErr != nil {
+		s.infoCacheMu.Lock()
+		s.infoCache.seedLoaded = false
+		s.infoCacheMu.Unlock()
+		s.logSeedWarningOnce(worldDir, primaryStatErr)
+		return ""
+	}
+	fallbackStamp, fallbackStatErr := statFileStamp(root, filepath.Join(relWorldDir, "level.dat_old"))
+	if fallbackStatErr != nil {
+		s.infoCacheMu.Lock()
+		s.infoCache.seedLoaded = false
+		s.infoCacheMu.Unlock()
+		s.logSeedWarningOnce(worldDir, fallbackStatErr)
+		return ""
+	}
+	if !primaryStamp.exists && !fallbackStamp.exists {
+		s.infoCacheMu.Lock()
+		s.infoCache.seedLoaded = false
+		s.infoCache.lastSeedWarnKey = ""
+		s.infoCacheMu.Unlock()
+		return ""
+	}
+
+	s.infoCacheMu.Lock()
+	if s.infoCache.seedLoaded &&
+		s.infoCache.seedWorldDir == relWorldDir &&
+		s.infoCache.seedPrimaryStamp.equal(primaryStamp) &&
+		s.infoCache.seedFallbackStamp.equal(fallbackStamp) {
+		cached := s.infoCache.seedValue
+		s.infoCacheMu.Unlock()
+		return cached
+	}
+	s.infoCacheMu.Unlock()
+
+	seed, err := config.ReadWorldSeed(cleanAppDir, relWorldDir)
+	seedStr := ""
+	switch {
+	case err == nil:
+		seedStr = strconv.FormatInt(seed, 10)
+		s.infoCacheMu.Lock()
+		s.infoCache.lastSeedWarnKey = ""
+		s.infoCacheMu.Unlock()
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, config.ErrSeedNotFound):
+		s.infoCacheMu.Lock()
+		s.infoCache.lastSeedWarnKey = ""
+		s.infoCacheMu.Unlock()
+	default:
+		s.logSeedWarningOnce(worldDir, err)
+	}
+
+	s.infoCacheMu.Lock()
+	s.infoCache.seedLoaded = true
+	s.infoCache.seedWorldDir = relWorldDir
+	s.infoCache.seedPrimaryStamp = primaryStamp
+	s.infoCache.seedFallbackStamp = fallbackStamp
+	s.infoCache.seedValue = seedStr
+	s.infoCacheMu.Unlock()
+	return seedStr
+}
+
+func (s *Server) logSeedWarningOnce(worldDir string, err error) {
+	warnKey := worldDir + "|" + err.Error()
+	s.infoCacheMu.Lock()
+	if s.infoCache.lastSeedWarnKey == warnKey {
+		s.infoCacheMu.Unlock()
+		return
+	}
+	s.infoCache.lastSeedWarnKey = warnKey
+	s.infoCacheMu.Unlock()
+	s.logger.Warn("Failed to read world seed", "worldDir", worldDir, "err", err)
+}
+
+func formatGameMode(mode string) string {
+	trimmed := strings.TrimSpace(mode)
+	switch strings.ToLower(trimmed) {
+	case "":
+		return ""
+	case "0", "survival":
+		return "Survival"
+	case "1", "creative":
+		return "Creative"
+	case "2", "adventure":
+		return "Adventure"
+	case "6", "spectator":
+		return "Spectator"
+	default:
+		runes := []rune(strings.ToLower(trimmed))
+		runes[0] = unicode.ToUpper(runes[0])
+		return string(runes)
+	}
+}
+
 func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	tmpl := template.Must(template.New("index").Parse(htmlTemplate))
 	if err := tmpl.Execute(w, nil); err != nil {
@@ -316,12 +621,133 @@ const htmlTemplate = `
         }
         .status.connected { background: #6A9955; }
         .status.disconnected { background: #F44747; }
+        #server-info {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+            gap: 10px;
+            margin-bottom: 16px;
+        }
+        #server-info.hidden {
+            display: none;
+        }
+        .info-card {
+            background: #2d2d2d;
+            border: 1px solid #3d3d3d;
+            border-radius: 5px;
+            padding: 10px 12px;
+        }
+        .info-label {
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: #9e9e9e;
+            margin-bottom: 4px;
+        }
+        .info-value {
+            font-size: 14px;
+            font-weight: bold;
+            color: #d4d4d4;
+            word-break: break-word;
+        }
+        .info-value-seed {
+            user-select: all;
+            word-break: break-all;
+        }
     </style>
     <script>
         let ws;
         let reconnectAttempts = 0;
         const maxReconnectAttempts = 5;
         let isLoggingOut = false;
+        let infoPollTimer = null;
+        let infoRefreshTimer = null;
+        const infoRefreshKeywords = [
+            'Player connected:',
+            'Player disconnected:',
+            'players online:',
+            'Server started',
+            'Opening level',
+            'Level Name:',
+            'Game mode:',
+            'default game mode'
+        ];
+
+        function renderServerInfo(info) {
+            document.getElementById('info-server-name').textContent = info.serverName || '—';
+            document.getElementById('info-level-name').textContent = info.levelName || '—';
+            document.getElementById('info-game-mode').textContent = info.gameMode || '—';
+            document.getElementById('info-players').textContent = info.playersOnline + ' / ' + info.maxPlayers;
+            document.getElementById('info-world-seed').textContent = info.worldSeed || 'Unavailable';
+            document.getElementById('server-info').classList.remove('hidden');
+        }
+
+        function stopInfoPolling() {
+            if (infoPollTimer !== null) {
+                clearInterval(infoPollTimer);
+                infoPollTimer = null;
+            }
+            if (infoRefreshTimer !== null) {
+                clearTimeout(infoRefreshTimer);
+                infoRefreshTimer = null;
+            }
+        }
+
+        function clearServerInfo() {
+            stopInfoPolling();
+            document.getElementById('server-info').classList.add('hidden');
+            document.getElementById('info-server-name').textContent = '';
+            document.getElementById('info-level-name').textContent = '';
+            document.getElementById('info-game-mode').textContent = '';
+            document.getElementById('info-players').textContent = '';
+            document.getElementById('info-world-seed').textContent = '';
+        }
+
+        function fetchServerInfo() {
+            const authKey = localStorage.getItem('authKey');
+            if (!authKey || isLoggingOut) {
+                return;
+            }
+
+            fetch('/api/info', {
+                headers: { 'X-Auth-Key': authKey }
+            }).then(function(response) {
+                if (response.status === 401) {
+                    clearServerInfo();
+                    return null;
+                }
+                if (!response.ok) {
+                    return null;
+                }
+                return response.json();
+            }).then(function(data) {
+                if (data && !isLoggingOut) {
+                    renderServerInfo(data);
+                }
+            }).catch(function(error) {
+                console.error('Failed to fetch server info:', error);
+            });
+        }
+
+        function startInfoPolling() {
+            stopInfoPolling();
+            infoPollTimer = setInterval(fetchServerInfo, 5000);
+        }
+
+        function scheduleServerInfoRefresh() {
+            if (infoRefreshTimer !== null) {
+                clearTimeout(infoRefreshTimer);
+            }
+            infoRefreshTimer = setTimeout(function() {
+                infoRefreshTimer = null;
+                fetchServerInfo();
+            }, 150);
+        }
+
+        function shouldRefreshServerInfo(line) {
+            return infoRefreshKeywords.some(function(keyword) {
+                return line.indexOf(keyword) !== -1;
+            });
+        }
 
         function setInputEnabled(enabled) {
             document.getElementById('command-input').disabled = !enabled;
@@ -372,6 +798,8 @@ const htmlTemplate = `
                 reconnectAttempts = 0;
                 setInputEnabled(true);
                 updateAuthButton();
+                fetchServerInfo();
+                startInfoPolling();
             };
 
             ws.onclose = function(event) {
@@ -380,6 +808,7 @@ const htmlTemplate = `
                     return;
                 }
 
+                stopInfoPolling();
                 const status = document.getElementById('status');
                 status.textContent = 'Disconnected';
                 status.className = 'status disconnected';
@@ -389,6 +818,7 @@ const htmlTemplate = `
                 // Check if it was an auth error (code 1008 is policy violation)
                 if (event.code === 1008) {
                     localStorage.removeItem('authKey'); // Clear invalid key
+                    clearServerInfo();
                     updateAuthButton();
                     const output = document.getElementById('output');
                     output.innerHTML +=
@@ -413,6 +843,9 @@ const htmlTemplate = `
                 div.textContent = line;
                 output.appendChild(div);
                 output.scrollTop = output.scrollHeight;
+                if (shouldRefreshServerInfo(line)) {
+                    scheduleServerInfoRefresh();
+                }
             };
 
             ws.onerror = function(error) {
@@ -446,6 +879,7 @@ const htmlTemplate = `
 
             const output = document.getElementById('output');
             output.textContent = '';
+            clearServerInfo();
         }
 
         function login() {
@@ -474,6 +908,28 @@ const htmlTemplate = `
         <button id="auth-button" onclick="login()">Login</button>
     </div>
     <h1>Minecraft Server Output</h1>
+    <div id="server-info" class="hidden">
+        <div class="info-card">
+            <div class="info-label">Server Name</div>
+            <div id="info-server-name" class="info-value"></div>
+        </div>
+        <div class="info-card">
+            <div class="info-label">Level Name</div>
+            <div id="info-level-name" class="info-value"></div>
+        </div>
+        <div class="info-card">
+            <div class="info-label">Game Mode</div>
+            <div id="info-game-mode" class="info-value"></div>
+        </div>
+        <div class="info-card">
+            <div class="info-label">Players</div>
+            <div id="info-players" class="info-value"></div>
+        </div>
+        <div class="info-card">
+            <div class="info-label">World Seed</div>
+            <div id="info-world-seed" class="info-value info-value-seed"></div>
+        </div>
+    </div>
     <div id="output"></div>
     <div id="input-container">
         <input type="text" id="command-input" placeholder="Type a command and press Enter">

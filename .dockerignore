@@ -1,0 +1,11 @@
+.git
+.github
+.env
+worlds
+dist
+data
+images
+minecraft-bedrock-wrapper
+test.py
+*.out
+coverage.*

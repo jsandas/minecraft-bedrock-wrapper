@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -130,6 +131,22 @@ func TestValidateRuntimeConfigPreservesPortWhenUnset(t *testing.T) {
 	}
 	if got := os.Getenv("PORT"); got != "19132" {
 		t.Fatalf("PORT = %q; want %q", got, "19132")
+	}
+}
+
+func TestResolveWorkDirReturnsAbsolutePath(t *testing.T) {
+	t.Parallel()
+
+	got, err := resolveWorkDir("./server")
+	if err != nil {
+		t.Fatalf("resolveWorkDir() error = %v", err)
+	}
+	if !filepath.IsAbs(got) {
+		t.Fatalf("resolveWorkDir() = %q; want absolute path", got)
+	}
+	wantSuffix := string(filepath.Separator) + "server"
+	if !strings.HasSuffix(got, wantSuffix) {
+		t.Fatalf("resolveWorkDir() = %q; want suffix %q", got, wantSuffix)
 	}
 }
 

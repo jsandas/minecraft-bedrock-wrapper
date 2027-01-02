@@ -1,0 +1,19 @@
+# Local testing configuration only. Replace AUTH_KEY with a strong secret before deploying.
+services:
+  server:
+    build:
+      context: .
+    image: minecraft-bedrock
+    environment:
+      EULA_ACCEPT: "true"
+      AUTH_KEY: "supersecret"  # Local testing only; change for non-local use.
+      PORT: "19132"
+      CFG_SERVER_NAME: test_server
+      CFG_GAMEMODE: creative
+      CFG_LEVEL_NAME: test_server
+    ports:
+      - '8080:8080'
+      - '19132:19132'  # NetherNet signaling & handshake
+      - '19132:19132/udp'  # NetherNet data transport (configured via server-udp-ports)
+    # volumes:
+    #   - $PWD/worlds:/opt/minecraft/worlds

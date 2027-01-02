@@ -18,24 +18,30 @@ const (
 
 // Runner manages the execution of a command and its I/O.
 type Runner struct {
-	cmd        *exec.Cmd
-	stdin      chan string
-	outputChan chan string   // Channel for streaming output
-	done       chan struct{} // Channel to signal when the command is done
-	stdinMu    sync.Mutex
-	closed     bool
-	stdinOnce  sync.Once
-	ready      atomic.Bool // Tracks if the server is ready
+	cmd                  *exec.Cmd
+	stdin                chan string
+	outputChan           chan string   // Channel for streaming output
+	done                 chan struct{} // Channel to signal when the command is done
+	stdinMu              sync.Mutex
+	closed               bool
+	stdinOnce            sync.Once
+	ready                atomic.Bool // Tracks if the server is ready
+	infoMu               sync.RWMutex
+	runtimeInfo          RuntimeInfo
+	onlinePlayers        map[string]string
+	expectingListPlayers bool
+	expectedListCount    int
 }
 
 // New creates a new Runner instance.
 func New(command string, args ...string) *Runner {
 	return &Runner{
 		// #nosec G204 -- command and args are validated by the caller before Runner is created.
-		cmd:        exec.CommandContext(context.Background(), command, args...),
-		stdin:      make(chan string),
-		outputChan: make(chan string, outputBufferSize), // Buffered channel for output.
-		done:       make(chan struct{}),
+		cmd:           exec.CommandContext(context.Background(), command, args...),
+		stdin:         make(chan string),
+		outputChan:    make(chan string, outputBufferSize), // Buffered channel for output.
+		done:          make(chan struct{}),
+		onlinePlayers: make(map[string]string),
 	}
 }
 
@@ -77,12 +83,13 @@ func (r *Runner) Start() error {
 		defer scanners.Done()
 		for outScanner.Scan() {
 			line := outScanner.Text()
+			r.checkServerReady(line)
+			r.parseOutputLine(line)
 			select {
 			case r.outputChan <- line:
 			default:
 				// Channel is full, discard output
 			}
-			r.checkServerReady(line)
 		}
 	}()
 

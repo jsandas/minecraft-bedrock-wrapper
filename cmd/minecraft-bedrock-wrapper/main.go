@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 
@@ -91,7 +92,7 @@ func run(args []string) int {
 		return 1
 	}
 
-	return runServer(flags, logger)
+	return runServer(flags, workDir, logger)
 }
 
 func parseFlags(args []string) (cliFlags, error) {
@@ -185,14 +186,19 @@ func prepareRuntime(flags cliFlags, workDir string, logger *slog.Logger) error {
 	return nil
 }
 
-func runServer(flags cliFlags, logger *slog.Logger) int {
+func runServer(flags cliFlags, workDir string, logger *slog.Logger) int {
 	cmdRunner := runner.New(*flags.command)
 	if startErr := cmdRunner.Start(); startErr != nil {
 		fmt.Fprintf(os.Stderr, "Error starting command: %v\n", startErr)
 		return 1
 	}
 
-	srv := server.New(server.Config{Runner: cmdRunner, AuthKey: *flags.authKey, Logger: logger})
+	srv := server.New(server.Config{
+		Runner:  cmdRunner,
+		AuthKey: *flags.authKey,
+		WorkDir: workDir,
+		Logger:  logger,
+	})
 	serverErrCh := make(chan error, 1)
 	go func() {
 		if startErr := srv.Start(*flags.listenAddress); startErr != nil {
@@ -242,7 +248,7 @@ func eulaAccepted() bool {
 
 func resolveWorkDir(appDir string) (string, error) {
 	if appDir != "" {
-		return appDir, nil
+		return filepath.Abs(appDir)
 	}
 
 	return os.Getwd()

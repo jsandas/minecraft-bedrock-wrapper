@@ -1,4 +1,4 @@
-.PHONY: test test-integration test-unit build clean docker-up docker-down example quality fmt fmt-check go-mod-tidy lint lint-install help
+.PHONY: test test-integration test-unit build clean docker-up docker-down example quality fmt fmt-check go-mod-tidy lint lint-install security security-install help
 
 # Default target
 all: build
@@ -69,8 +69,20 @@ fmt:
 	gofmt -s -w .
 
 # Run all code quality checks
-quality: fmt-check go-mod-tidy lint
+quality: fmt-check go-mod-tidy lint security
 	@echo "All code quality checks passed!"
+
+# Run security checks with gosec
+security:
+	@gosec ./...
+
+# Install gosec and run security checks
+security-install:
+	@if ! command -v gosec >/dev/null 2>&1; then \
+		echo "Installing gosec..."; \
+		go install github.com/securego/gosec/v2/cmd/gosec@latest; \
+	fi
+	@gosec ./...
 
 # Run example
 example: build
@@ -94,6 +106,8 @@ help:
 	@echo "  fmt-check           - Check code formatting"
 	@echo "  fmt                 - Format code with gofmt"
 	@echo "  go-mod-tidy         - Check if go.mod is tidy"
+	@echo "  security            - Run security checks with gosec"
+	@echo "  security-install    - Install gosec and run security checks"
 	@echo ""
 	@echo "Other:"
 	@echo "  example             - Run the example"

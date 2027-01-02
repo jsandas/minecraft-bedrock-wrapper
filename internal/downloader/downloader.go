@@ -128,6 +128,7 @@ func ensureSafeDir(path string) error {
 	if err := os.MkdirAll(path, safeDirMode); err != nil {
 		return err
 	}
+	// #nosec G302 -- path is a directory requiring traverse permissions (0750).
 	return os.Chmod(path, safeDirMode)
 }
 

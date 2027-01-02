@@ -15,7 +15,6 @@ linters:
     - ineffassign   # Detect ineffectual assignments
     - staticcheck   # Advanced static analysis
     - unused        # Find unused code
-    - gosec         # Security-focused checks
     - revive        # Fast, configurable linter
 
   settings:
@@ -37,4 +36,3 @@ linters:
       - path: '_test\.go'
         linters:
           - errcheck
-          - gosec
